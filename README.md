@@ -1,7 +1,25 @@
-# TraceCheck
+<p align="center">
+  <img src="assets/icon.png" width="112" alt="TraceCheck icon">
+</p>
 
-Draw a state machine with variables, check invariants over **all** reachable
-states, and get a shortest counterexample trace when one exists.
+<h1 align="center">TraceCheck</h1>
+
+<p align="center">
+  Draw a state machine with variables, check invariants over <b>all</b> reachable
+  states,<br>and get a shortest counterexample trace when one exists.
+</p>
+
+<p align="center">
+  <img src="https://img.shields.io/badge/Blood-0.0.30-4F46E5?style=for-the-badge" alt="Blood 0.0.30">
+  <img src="https://img.shields.io/badge/tests-31%20passing-16A34A?style=for-the-badge" alt="31 tests passing">
+  <img src="https://img.shields.io/badge/license-MIT-111827?style=for-the-badge" alt="MIT license">
+</p>
+
+<p align="center">
+  <img src="assets/screenshot.png" width="900" alt="TraceCheck counterexample view: the Idle state highlighted with balance = -5, after withdraw_small then withdraw_bug">
+</p>
+
+<p align="center"><i>Counterexample view — diagram, highlighted step, and trace stepper rendered from <code>view.blood</code>'s SVG/text output.</i></p>
 
 Pure Blood core — `src/model.blood` (types, validation, JSON),
 `src/expr.blood` (parser/evaluator/effects), `src/explore.blood`
