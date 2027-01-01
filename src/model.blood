@@ -1,0 +1,206 @@
+namespace tracecheck
+
+@derive(std.Json, std.Eq)
+pub struct State { id: str, name: str, x: i64, y: i64 }
+
+@derive(std.Json, std.Eq)
+pub struct Var { name: str, kind: str, min: i64, max: i64, init: i64 }
+
+@derive(std.Json, std.Eq)
+pub struct Transition { id: str, from: str, to: str, name: str, guard: str, effects: Vec<str> }
+
+@derive(std.Json, std.Eq)
+pub struct Model {
+    start: str
+    states: Vec<State>
+    vars: Vec<Var>
+    transitions: Vec<Transition>
+    invariants: Vec<str>
+    cap: u64
+}
+
+pub fn var_declared(m: Model, name: str) -> bool {
+    for v in m.vars {
+        if v.name == name { return true }
+    }
+    false
+}
+
+pub fn state_declared(m: Model, id: str) -> bool {
+    for s in m.states {
+        if s.id == id { return true }
+    }
+    false
+}
+
+pub fn find_var(m: Model, name: str) -> Option<Var> {
+    for v in m.vars {
+        if v.name == name { return .Some(v.clone()) }
+    }
+    .None
+}
+
+fn check_expr_refs(mut errs: Vec<str>, m: Model, where_: str, src: str, e: Expr) {
+    for v in expr_vars(e) {
+        if !var_declared(m, v.clone()) {
+            errs.push("$where_ '$src' references undeclared variable '$v'")
+        }
+    }
+}
+
+pub fn validate(m: Model) -> Vec<str> {
+    let errs: Vec<str> = []
+    if m.states.is_empty() { errs.push("model has no states") }
+    if m.start == "" {
+        errs.push("start state is missing (empty start)")
+    } else if !m.states.is_empty() && !state_declared(m, m.start.clone()) {
+        errs.push("start state '${m.start}' not found")
+    }
+    if m.cap == 0 { errs.push("cap must be at least 1") }
+    for i in 0..m.states.len() {
+        for j in i + 1..m.states.len() {
+            let a = m.states.get_cloned(i) ?? State { id: "", name: "", x: 0, y: 0 }
+            let b = m.states.get_cloned(j) ?? State { id: "", name: "", x: 0, y: 0 }
+            if a.id == b.id { errs.push("duplicate state id '${a.id}'") }
+            if a.name == b.name { errs.push("duplicate state name '${a.name}'") }
+        }
+    }
+    for i in 0..m.vars.len() {
+        for j in i + 1..m.vars.len() {
+            let a = m.vars.get_cloned(i) ?? Var { name: "", kind: "", min: 0, max: 0, init: 0 }
+            let b = m.vars.get_cloned(j) ?? Var { name: "", kind: "", min: 0, max: 0, init: 0 }
+            if a.name == b.name { errs.push("duplicate variable name '${a.name}'") }
+        }
+    }
+    for v in m.vars {
+        if v.kind != "int" && v.kind != "bool" {
+            errs.push("variable '${v.name}' has unknown kind '${v.kind}' (expected int or bool)")
+        }
+        if v.min > v.max { errs.push("variable '${v.name}' has min > max") }
+        if v.init < v.min || v.init > v.max {
+            errs.push("variable '${v.name}' init out of range [${v.min}, ${v.max}]: ${v.init}")
+        }
+        if v.kind == "bool" && !(v.min == 0 && v.max == 1) {
+            errs.push("bool variable '${v.name}' must have range 0..1")
+        }
+    }
+    for i in 0..m.transitions.len() {
+        for j in i + 1..m.transitions.len() {
+            let a = m.transitions.get_cloned(i) ?? Transition { id: "", from: "", to: "", name: "", guard: "", effects: [] }
+            let b = m.transitions.get_cloned(j) ?? Transition { id: "", from: "", to: "", name: "", guard: "", effects: [] }
+            if a.id == b.id { errs.push("duplicate transition id '${a.id}'") }
+        }
+    }
+    for t in m.transitions {
+        if !state_declared(m, t.from.clone()) {
+            errs.push("transition '${t.id}' has unknown from state '${t.from}'")
+        }
+        if !state_declared(m, t.to.clone()) {
+            errs.push("transition '${t.id}' has unknown to state '${t.to}'")
+        }
+        if t.guard != "" {
+            match parse_expr(t.guard.clone()) {
+                .Ok(e) => check_expr_refs(mut errs, m, "guard of transition '${t.id}'", t.guard.clone(), e),
+                .Err(e) => errs.push("guard of transition '${t.id}' does not parse at ${e.pos}: ${e.msg}"),
+            }
+        }
+        for eff_src in t.effects {
+            match parse_effect(eff_src.clone()) {
+                .Ok(eff) => {
+                    if !var_declared(m, eff.target.clone()) {
+                        errs.push("effect of transition '${t.id}' references undeclared variable '${eff.target}'")
+                    }
+                    check_expr_refs(mut errs, m, "effect of transition '${t.id}'", eff_src.clone(), eff.expr.clone())
+                }
+                .Err(e) => errs.push("effect of transition '${t.id}' does not parse at ${e.pos}: ${e.msg}"),
+            }
+        }
+    }
+    for inv in m.invariants {
+        match parse_expr(inv.clone()) {
+            .Ok(e) => check_expr_refs(mut errs, m, "invariant", inv.clone(), e),
+            .Err(e) => errs.push("invariant '$inv' does not parse at ${e.pos}: ${e.msg}"),
+        }
+    }
+    errs
+}
+
+pub fn model_to_json(m: Model) -> str { std.json.encode(m) }
+
+pub fn model_from_json(s: str) -> Result<Model, str> {
+    match try std.json.decode<Model>(s.clone()) {
+        .Ok(m) => .Ok(m),
+        .Err(bad) => .Err("invalid model JSON: ${bad.format_in(s)}"),
+    }
+}
+
+pub fn atm_model() -> Model {
+    Model {
+        start: "idle"
+        states: [State { id: "idle", name: "Idle", x: 0, y: 0 }]
+        vars: [Var { name: "balance", kind: "int", min: -100, max: 100, init: 10 }]
+        transitions: [
+            Transition { id: "t1", from: "idle", to: "idle", name: "withdraw_small", guard: "balance >= 5", effects: ["balance -= 5"] },
+            Transition { id: "t2", from: "idle", to: "idle", name: "withdraw_bug", guard: "", effects: ["balance -= 10"] },
+        ]
+        invariants: ["balance >= 0"]
+        cap: 1000
+    }
+}
+
+fn has_err(errs: Vec<str>, sub: str) -> bool {
+    for e in errs {
+        if e.contains(sub) { return true }
+    }
+    false
+}
+
+test "model round-trips through JSON" {
+    let m = atm_model()
+    let s = model_to_json(m.clone())
+    let back = match model_from_json(s) { .Ok(m) => m, .Err(msg) => { assert false; atm_model() } }
+    assert back == m
+    assert validate(m).is_empty()
+}
+
+test "duplicate state names rejected" {
+    let m = Model { states: [State { id: "a", name: "S", x: 0, y: 0 }, State { id: "b", name: "S", x: 0, y: 0 }], ..atm_model() }
+    assert has_err(validate(m), "duplicate")
+}
+
+test "unknown from state rejected" {
+    let m = Model { transitions: [Transition { id: "t", from: "ghost", to: "idle", name: "x", guard: "", effects: [] }], ..atm_model() }
+    assert has_err(validate(m), "unknown from state")
+}
+
+test "init out of range rejected" {
+    let m = Model { vars: [Var { name: "balance", kind: "int", min: 0, max: 5, init: 10 }], ..atm_model() }
+    assert has_err(validate(m), "init out of range")
+}
+
+test "malformed JSON is a readable error" {
+    match model_from_json("{not json") {
+        .Ok(_) => assert false,
+        .Err(msg) => assert msg.contains("JSON"),
+    }
+    match model_from_json("{\"start\": 1}") {
+        .Ok(_) => assert false,
+        .Err(msg) => assert msg.contains("JSON"),
+    }
+}
+
+test "empty model and missing start blocked" {
+    let empty = Model { start: "", states: [], vars: [], transitions: [], invariants: [], cap: 100 }
+    let errs = validate(empty)
+    assert has_err(errs.clone(), "no states")
+    assert has_err(errs, "start")
+    let m = Model { start: "ghost", ..atm_model() }
+    assert has_err(validate(m), "start state 'ghost' not found")
+}
+
+test "undeclared variable references rejected" {
+    let m = Model { invariants: ["nope >= 0"], ..atm_model() }
+    assert has_err(validate(m), "undeclared variable 'nope'")
+    let m2 = Model { transitions: [Transition { id: "t", from: "idle", to: "idle", name: "x", guard: "", effects: ["nope = 1"] }], ..atm_model() }
+    assert has_err(validate(m2), "undeclared variable 'nope'")
+}

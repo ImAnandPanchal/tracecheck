@@ -1,0 +1,418 @@
+namespace tracecheck
+
+// Expression language. Precedence (loosest first): or, and, comparison
+// (== != < <= > >=, non-chaining), additive (+ -), multiplicative (*),
+// unary (not, -), atom. So `not` binds tighter than comparison.
+
+@derive(std.Eq, std.Copy)
+pub enum Op { Add, Sub, Mul, Eq, Ne, Lt, Le, Gt, Ge, And, Or }
+
+@derive(std.Eq)
+pub enum Expr {
+    Lit { v: i64 },
+    BoolLit { v: bool },
+    Var { name: str },
+    Neg { a: Expr },
+    Not { a: Expr },
+    Bin { op: Op, a: Expr, b: Expr },
+}
+
+@derive(std.Eq, std.Copy)
+pub enum Value {
+    Int { v: i64 },
+    Bool { v: bool },
+}
+
+@derive(std.Eq)
+pub struct ParseErr { pos: u64, msg: str }
+
+@derive(std.Eq)
+pub struct EvalErr { msg: str }
+
+@derive(std.Eq)
+pub struct Effect { target: str, op: str, expr: Expr }
+
+pub struct Parser { s: str, pos: u64 }
+
+pub fn Parser.len(p: Parser) -> u64 { p.s.len() }
+
+pub fn Parser.byte_at(p: Parser) -> u8 {
+    if p.pos >= p.s.len() { 0 } else { p.s.byte(p.pos) }
+}
+
+pub fn Parser.at_byte(p: Parser, i: u64) -> u8 {
+    if i >= p.s.len() { 0 } else { p.s.byte(i) }
+}
+
+pub fn Parser.skip_ws(mut p: Parser) {
+    while p.pos < p.s.len() {
+        let b = p.s.byte(p.pos)
+        if b == 32 || b == 9 || b == 10 || b == 13 { p.pos += 1 } else { break }
+    }
+}
+
+pub fn is_ident_start(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+}
+
+pub fn is_ident(b: u8) -> bool {
+    is_ident_start(b) || (b >= 48 && b <= 57)
+}
+
+pub fn Parser.eat(mut p: Parser, tok: str) -> bool {
+    p.skip_ws()
+    let end = p.pos + tok.len()
+    if end <= p.s.len() && p.s[p.pos..end] == tok {
+        p.pos = end
+        true
+    } else { false }
+}
+
+pub fn Parser.eat_kw(mut p: Parser, kw: str) -> bool {
+    p.skip_ws()
+    let end = p.pos + kw.len()
+    if end <= p.s.len() && p.s[p.pos..end] == kw && !is_ident(p.at_byte(end)) {
+        p.pos = end
+        true
+    } else { false }
+}
+
+pub fn Parser.take_ident(mut p: Parser) -> Result<str, ParseErr> {
+    p.skip_ws()
+    let start = p.pos
+    if !is_ident_start(p.byte_at()) {
+        return .Err(ParseErr { pos: start, msg: "expected identifier" })
+    }
+    while p.pos < p.s.len() && is_ident(p.byte_at()) { p.pos += 1 }
+    .Ok(p.s[start..p.pos].clone())
+}
+
+pub fn Parser.parse_or(mut p: Parser) -> Result<Expr, ParseErr> {
+    let acc = p.parse_and()?
+    loop {
+        if p.eat_kw("or") {
+            let right = p.parse_and()?
+            acc = Expr.Bin { op: .Or, a: acc, b: right }
+        } else { break }
+    }
+    .Ok(acc)
+}
+
+pub fn Parser.parse_and(mut p: Parser) -> Result<Expr, ParseErr> {
+    let left = p.parse_cmp()?
+    let acc = left
+    loop {
+        if p.eat_kw("and") {
+            let right = p.parse_cmp()?
+            acc = Expr.Bin { op: .And, a: acc, b: right }
+        } else { break }
+    }
+    .Ok(acc)
+}
+
+pub fn Parser.parse_cmp(mut p: Parser) -> Result<Expr, ParseErr> {
+    let left = p.parse_add()?
+    p.skip_ws()
+    let rest2 = if p.pos + 2 <= p.s.len() { p.s[p.pos..p.pos + 2].clone() } else { "" }
+    let op: Option<Op> = if rest2 == "==" { .Some(.Eq) } else if rest2 == "!=" { .Some(.Ne) } else if rest2 == "<=" { .Some(.Le) } else if rest2 == ">=" { .Some(.Ge) } else if p.byte_at() == 60 { .Some(.Lt) } else if p.byte_at() == 62 { .Some(.Gt) } else { .None }
+    match op {
+        .Some(o) => {
+            p.pos += if o == .Lt || o == .Gt { 1 } else { 2 }
+            let right = p.parse_add()?
+            .Ok(Expr.Bin { op: o, a: left, b: right })
+        }
+        .None => .Ok(left),
+    }
+}
+
+pub fn Parser.parse_add(mut p: Parser) -> Result<Expr, ParseErr> {
+    let acc = p.parse_mul()?
+    loop {
+        if p.eat("+") {
+            let right = p.parse_mul()?
+            acc = Expr.Bin { op: .Add, a: acc, b: right }
+        } else if p.eat("-") {
+            let right = p.parse_mul()?
+            acc = Expr.Bin { op: .Sub, a: acc, b: right }
+        } else { break }
+    }
+    .Ok(acc)
+}
+
+pub fn Parser.parse_mul(mut p: Parser) -> Result<Expr, ParseErr> {
+    let acc = p.parse_unary()?
+    loop {
+        if p.eat("*") {
+            let right = p.parse_unary()?
+            acc = Expr.Bin { op: .Mul, a: acc, b: right }
+        } else { break }
+    }
+    .Ok(acc)
+}
+
+pub fn Parser.parse_unary(mut p: Parser) -> Result<Expr, ParseErr> {
+    if p.eat_kw("not") {
+        let inner = p.parse_unary()?
+        return .Ok(Expr.Not { a: inner })
+    }
+    if p.eat("-") {
+        let inner = p.parse_unary()?
+        return .Ok(Expr.Neg { a: inner })
+    }
+    p.parse_atom()
+}
+
+pub fn Parser.parse_atom(mut p: Parser) -> Result<Expr, ParseErr> {
+    p.skip_ws()
+    let start = p.pos
+    let b = p.byte_at()
+    if b == 40 {
+        p.pos += 1
+        let inner = p.parse_or()?
+        if p.eat(")") { return .Ok(inner) }
+        return .Err(ParseErr { pos: p.pos, msg: "expected ')'" })
+    }
+    if b >= 48 && b <= 57 {
+        let v: i64 = 0
+        while p.pos < p.s.len() && p.byte_at() >= 48 && p.byte_at() <= 57 {
+            v = v * 10 + (p.byte_at() - 48).to_i64()
+            p.pos += 1
+        }
+        return .Ok(Expr.Lit { v })
+    }
+    if is_ident_start(b) {
+        let name = p.take_ident()?
+        if name == "true" { return .Ok(Expr.BoolLit { v: true }) }
+        if name == "false" { return .Ok(Expr.BoolLit { v: false }) }
+        return .Ok(Expr.Var { name })
+    }
+    .Err(ParseErr { pos: start, msg: "expected expression" })
+}
+
+pub fn parse_expr(s: str) -> Result<Expr, ParseErr> {
+    let p = Parser { s: s.clone(), pos: 0 }
+    let p2 = Parser { s: s.clone(), pos: 0 }
+    let par = p2
+    let e = par.parse_or()?
+    par.skip_ws()
+    if par.pos != par.s.len() {
+        return .Err(ParseErr { pos: par.pos, msg: "unexpected trailing input" })
+    }
+    let _ = p
+    .Ok(e)
+}
+
+pub fn parse_effect(s: str) -> Result<Effect, ParseErr> {
+    let trimmed = if s.ends_with(";") { s[0..s.len() - 1].clone() } else { s.clone() }
+    let p = Parser { s: trimmed.clone(), pos: 0 }
+    let par = p
+    let target = par.take_ident()?
+    let op = if par.eat("+=") { "+=" } else if par.eat("-=") { "-=" } else if par.eat("=") { "=" } else {
+        return .Err(ParseErr { pos: par.pos, msg: "expected '=', '+=' or '-=' in effect" })
+    }
+    par.skip_ws()
+    let rest = par.s[par.pos..par.s.len()].clone()
+    let e = parse_expr(rest)?
+    .Ok(Effect { target, op: op.clone(), expr: e })
+}
+
+pub fn lookup(env: Vec<(str, Value)>, name: str) -> Result<Value, EvalErr> {
+    for i in 0..env.len() {
+        let b = env.get_cloned(i) ?? ("", .Int { v: 0 })
+        if b.0 == name { return .Ok(b.1) }
+    }
+    .Err(EvalErr { msg: "unknown variable '$name'" })
+}
+
+pub fn type_name(v: Value) -> str {
+    match v {
+        .Int { .. } => "int",
+        .Bool { .. } => "bool",
+    }
+}
+
+pub fn eval(e: Expr, env: Vec<(str, Value)>) -> Result<Value, EvalErr> {
+    match e {
+        .Lit { v } => .Ok(.Int { v }),
+        .BoolLit { v } => .Ok(.Bool { v }),
+        .Var { name } => lookup(env, name),
+        .Neg { a } => match eval(a, env)? {
+            .Int { v } => .Ok(.Int { v: -v }),
+            other => .Err(EvalErr { msg: "cannot negate ${type_name(other)}" }),
+        },
+        .Not { a } => match eval(a, env)? {
+            .Bool { v } => .Ok(.Bool { v: !v }),
+            other => .Err(EvalErr { msg: "cannot apply not to ${type_name(other)}" }),
+        },
+        .Bin { op, a, b } => {
+            if op == .And {
+                return match eval(a, env.clone())? {
+                    .Bool { v: false } => .Ok(.Bool { v: false }),
+                    .Bool { .. } => match eval(b, env)? {
+                        .Bool { v } => .Ok(.Bool { v }),
+                        other => .Err(EvalErr { msg: "and expects bool operands, got ${type_name(other)}" }),
+                    },
+                    other => .Err(EvalErr { msg: "and expects bool operands, got ${type_name(other)}" }),
+                }
+            }
+            if op == .Or {
+                return match eval(a, env.clone())? {
+                    .Bool { v: true } => .Ok(.Bool { v: true }),
+                    .Bool { .. } => match eval(b, env)? {
+                        .Bool { v } => .Ok(.Bool { v }),
+                        other => .Err(EvalErr { msg: "or expects bool operands, got ${type_name(other)}" }),
+                    },
+                    other => .Err(EvalErr { msg: "or expects bool operands, got ${type_name(other)}" }),
+                }
+            }
+            let x = eval(a, env.clone())?
+            let y = eval(b, env)?
+            match op {
+                .Add => match (x, y) {
+                    (.Int { v: m }, .Int { v: n }) => .Ok(.Int { v: m + n }),
+                    _ => .Err(EvalErr { msg: "'+' expects int operands" }),
+                },
+                .Sub => match (x, y) {
+                    (.Int { v: m }, .Int { v: n }) => .Ok(.Int { v: m - n }),
+                    _ => .Err(EvalErr { msg: "expects int operands" }),
+                },
+                .Mul => match (x, y) {
+                    (.Int { v: m }, .Int { v: n }) => .Ok(.Int { v: m * n }),
+                    _ => .Err(EvalErr { msg: "'*' expects int operands" }),
+                },
+                .Eq => .Ok(.Bool { v: x == y }),
+                .Ne => .Ok(.Bool { v: x != y }),
+                .Lt => match (x, y) {
+                    (.Int { v: m }, .Int { v: n }) => .Ok(.Bool { v: m < n }),
+                    _ => .Err(EvalErr { msg: "'<' expects int operands" }),
+                },
+                .Le => match (x, y) {
+                    (.Int { v: m }, .Int { v: n }) => .Ok(.Bool { v: m <= n }),
+                    _ => .Err(EvalErr { msg: "'<=' expects int operands" }),
+                },
+                .Gt => match (x, y) {
+                    (.Int { v: m }, .Int { v: n }) => .Ok(.Bool { v: m > n }),
+                    _ => .Err(EvalErr { msg: "'>' expects int operands" }),
+                },
+                .Ge => match (x, y) {
+                    (.Int { v: m }, .Int { v: n }) => .Ok(.Bool { v: m >= n }),
+                    _ => .Err(EvalErr { msg: "'>=' expects int operands" }),
+                },
+                .And => .Err(EvalErr { msg: "unreachable and" }),
+                .Or => .Err(EvalErr { msg: "unreachable or" }),
+            }
+        }
+    }
+}
+
+pub fn eval_int(e: Expr, env: Vec<(str, Value)>) -> Result<i64, EvalErr> {
+    match eval(e, env)? {
+        .Int { v } => .Ok(v),
+        other => .Err(EvalErr { msg: "expected int, got ${type_name(other)}" }),
+    }
+}
+
+pub fn eval_bool(e: Expr, env: Vec<(str, Value)>) -> Result<bool, EvalErr> {
+    match eval(e, env)? {
+        .Bool { v } => .Ok(v),
+        other => .Err(EvalErr { msg: "expected bool, got ${type_name(other)}" }),
+    }
+}
+
+pub fn expr_vars(e: Expr) -> Vec<str> {
+    let out: Vec<str> = []
+    match e {
+        .Var { name } => out.push(name.clone()),
+        .Neg { a } => { for v in expr_vars(a) { out.push(v.clone()) } }
+        .Not { a } => { for v in expr_vars(a) { out.push(v.clone()) } }
+        .Bin { a, b, .. } => {
+            for v in expr_vars(a) { out.push(v.clone()) }
+            for v in expr_vars(b) { out.push(v.clone()) }
+        }
+        .Lit { .. } => {}
+        .BoolLit { .. } => {}
+    }
+    out
+}
+
+pub fn apply_effect(eff: Effect, env: Vec<(str, Value)>) -> Result<Vec<(str, Value)>, EvalErr> {
+    let cur = lookup(env, eff.target.clone())?
+    let rhs = eval(eff.expr.clone(), env.clone())?
+    let new_val: Value = if eff.op == "=" {
+        match (cur, rhs) {
+            (.Int { .. }, .Int { v }) => .Int { v },
+            (.Bool { .. }, .Bool { v }) => .Bool { v },
+            (c, r) => return .Err(EvalErr { msg: "effect '${eff.target} = ...' type mismatch: ${type_name(c)} vs ${type_name(r)}" }),
+        }
+    } else if eff.op == "+=" || eff.op == "-=" {
+        match (cur, rhs) {
+            (.Int { v: c }, .Int { v: r }) => .Int { v: if eff.op == "+=" { c + r } else { c - r } },
+            _ => return .Err(EvalErr { msg: "effect '${eff.op}' expects int variable and int value" }),
+        }
+    } else {
+        return .Err(EvalErr { msg: "unknown effect operator '${eff.op}'" })
+    }
+    let out: Vec<(str, Value)> = []
+    for i in 0..env.len() {
+        let b = env.get_cloned(i) ?? ("", .Int { v: 0 })
+        if b.0 == eff.target { out.push((b.0, new_val)) } else { out.push(b) }
+    }
+    .Ok(out)
+}
+
+fn env1() -> Vec<(str, Value)> {
+    [("balance", .Int { v: 10 }), ("locked", .Bool { v: false })]
+}
+
+test "precedence 1 + 2 * 3 == 7" {
+    let e = parse_expr("1 + 2 * 3 == 7")?
+    assert eval_bool(e, [])? == true
+    let e2 = parse_expr("1 + 2 * 3")?
+    assert eval_int(e2, [])? == 7
+    let e3 = parse_expr("(1 + 2) * 3")?
+    assert eval_int(e3, [])? == 9
+}
+
+test "bool logic and comparison" {
+    assert eval_bool(parse_expr("true and not false")?, [])? == true
+    assert eval_bool(parse_expr("false or true and false")?, [])? == false
+    assert eval_bool(parse_expr("balance >= 10")?, env1())? == true
+    assert eval_bool(parse_expr("balance >= 11")?, env1())? == false
+    assert eval_bool(parse_expr("locked == false")?, env1())? == true
+}
+
+test "unknown var is an eval error" {
+    let e = parse_expr("nope + 1")?
+    match eval_int(e.clone(), []) {
+        .Ok(_) => assert false,
+        .Err(_) => assert true,
+    }
+    assert eval_int(e, env1()).is_err()
+}
+
+test "error position on balance >=" {
+    match parse_expr("balance >=") {
+        .Ok(_) => assert false,
+        .Err(err) => assert err.pos == 10,
+    }
+}
+
+test "effects parse and apply" {
+    let eff = parse_effect("balance -= 5")?
+    assert eff.target == "balance" && eff.op == "-="
+    let env = apply_effect(eff, env1())?
+    assert eval_int(parse_expr("balance")?, env.clone())? == 5
+    let eff2 = parse_effect("locked = true")?
+    let env2 = apply_effect(eff2, env)?
+    assert eval_bool(parse_expr("locked")?, env2)? == true
+}
+
+test "type errors are eval errors" {
+    assert eval_int(parse_expr("true + 1")?, []).is_err()
+    assert eval_bool(parse_expr("balance")?, env1()).is_err()
+}
+
+test "expr_vars collects names" {
+    let vs = expr_vars(parse_expr("balance >= 10 and not locked")?)
+    assert vs.contains("balance") && vs.contains("locked") && vs.len() == 2
+}
