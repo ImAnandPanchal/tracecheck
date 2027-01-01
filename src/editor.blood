@@ -1,0 +1,97 @@
+namespace tracecheck
+
+// Pure editor operations on a Model (the canvas/inspector shell adapts
+// pointer events to these; they are unit-tested without any UI).
+
+pub fn add_state(move m: Model, move s: State) -> Model {
+    if state_declared(m.clone(), s.id.clone()) { return m }
+    let states = m.states.clone()
+    states.push(move s)
+    Model { states, ..m }
+}
+
+pub fn add_transition(move m: Model, move t: Transition) -> Model {
+    let transitions = m.transitions.clone()
+    transitions.push(move t)
+    Model { transitions, ..m }
+}
+
+pub fn delete_state(move m: Model, id: str) -> Model {
+    let states: Vec<State> = []
+    for s in m.states {
+        if s.id != id { states.push(s.clone()) }
+    }
+    let transitions: Vec<Transition> = []
+    for t in m.transitions {
+        if t.from != id && t.to != id { transitions.push(t.clone()) }
+    }
+    let start = if m.start == id { "" } else { m.start.clone() }
+    Model { start, states, transitions, ..m }
+}
+
+pub fn move_state(move m: Model, id: str, x: i64, y: i64) -> Model {
+    let states: Vec<State> = []
+    for s in m.states {
+        if s.id == id {
+            states.push(State { x, y, ..s.clone() })
+        } else {
+            states.push(s.clone())
+        }
+    }
+    Model { states, ..m }
+}
+
+pub fn set_guard(move m: Model, trans_id: str, guard: str) -> Model {
+    let transitions: Vec<Transition> = []
+    for t in m.transitions {
+        if t.id == trans_id {
+            transitions.push(Transition { guard: guard.clone(), ..t.clone() })
+        } else {
+            transitions.push(t.clone())
+        }
+    }
+    Model { transitions, ..m }
+}
+
+pub fn set_effects(move m: Model, trans_id: str, effects: Vec<str>) -> Model {
+    let transitions: Vec<Transition> = []
+    for t in m.transitions {
+        if t.id == trans_id {
+            transitions.push(Transition { effects: effects.clone(), ..t.clone() })
+        } else {
+            transitions.push(t.clone())
+        }
+    }
+    Model { transitions, ..m }
+}
+
+pub fn add_var(move m: Model, move v: Var) -> Model {
+    if var_declared(m.clone(), v.name.clone()) { return m }
+    let vars = m.vars.clone()
+    vars.push(move v)
+    Model { vars, ..m }
+}
+
+test "delete state removes its transitions" {
+    let m = delete_state(atm_model(), "idle")
+    let m2 = add_state(m.clone(), State { id: "b", name: "B", x: 1, y: 2 })
+    assert m2.states.len() == 1 && m2.states[0].id == "b"
+    assert m.transitions.is_empty()
+    assert m.start == ""
+}
+
+test "set_guard rewires guard fields" {
+    let m = set_guard(atm_model(), "t2", "balance >= 10")
+    let t = m.transitions.get_cloned(1) ?? Transition { id: "", from: "", to: "", name: "", guard: "", effects: [] }
+    assert t.guard == "balance >= 10"
+    assert m.transitions[0].guard == "balance >= 5"
+}
+
+test "move_state and add_transition" {
+    let m = move_state(atm_model(), "idle", 42, 7)
+    assert m.states[0].x == 42 && m.states[0].y == 7
+    let m2 = add_transition(m, Transition { id: "t3", from: "idle", to: "idle", name: "reset", guard: "", effects: ["balance = 10"] })
+    assert m2.transitions.len() == 3
+    let m3 = set_effects(m2, "t3", ["balance = 0"])
+    assert m3.transitions[2].effects.len() == 1 && m3.transitions[2].effects[0] == "balance = 0"
+}

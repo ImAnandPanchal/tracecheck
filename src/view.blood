@@ -1,0 +1,120 @@
+namespace tracecheck
+
+// Pure rendering helpers for the browser shell: SVG diagram string and
+// trace-stepper text. No UI imports — a canvas host embeds these verbatim.
+
+pub fn xml_escape(s: str) -> str {
+    let out = ""
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 38 {
+            out.push("&amp;")
+        } else if b == 60 {
+            out.push("&lt;")
+        } else if b == 62 {
+            out.push("&gt;")
+        } else if b == 34 {
+            out.push("&quot;")
+        } else {
+            out.push(s[i..i + 1].clone())
+        }
+    }
+    out
+}
+
+pub fn state_xy(m: Model, id: str) -> (i64, i64) {
+    for s in m.states {
+        if s.id == id { return (s.x, s.y) }
+    }
+    (0, 0)
+}
+
+pub fn render_svg(m: Model, trace: Vec<Step>, step_idx: u64) -> str {
+    let highlighted = if trace.is_empty() {
+        ""
+    } else {
+        let i = if step_idx >= trace.len() { trace.len() - 1 } else { step_idx }
+        trace[i].state.clone()
+    }
+    let svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"640\" height=\"400\" viewBox=\"0 0 640 400\">"
+    for t in m.transitions {
+        let (x1, y1) = state_xy(m.clone(), t.from.clone())
+        let (x2, y2) = state_xy(m.clone(), t.to.clone())
+        let label = xml_escape(t.name.clone())
+        if t.from == t.to {
+            svg.push("<path d=\"M $x1 $y1 C ${x1 - 40} ${y1 - 50}, ${x1 + 40} ${y1 - 50}, $x1 $y1\" fill=\"none\" stroke=\"#333\" stroke-width=\"2\"/>")
+            svg.push("<text x=\"${x1}\" y=\"${y1 - 34}\" font-size=\"11\" text-anchor=\"middle\">$label</text>")
+        } else {
+            let mx = (x1 + x2) / 2
+            let my = (y1 + y2) / 2 - 6
+            svg.push("<line x1=\"$x1\" y1=\"$y1\" x2=\"$x2\" y2=\"$y2\" stroke=\"#333\" stroke-width=\"2\"/>")
+            svg.push("<text x=\"$mx\" y=\"$my\" font-size=\"11\" text-anchor=\"middle\">$label</text>")
+        }
+    }
+    for s in m.states {
+        let (stroke, width) = if s.id == highlighted { ("#d33", 4i64) } else { ("#333", 2i64) }
+        let name = xml_escape(s.name.clone())
+        svg.push("<circle cx=\"${s.x}\" cy=\"${s.y}\" r=\"28\" fill=\"#fff\" stroke=\"$stroke\" stroke-width=\"$width\"/>")
+        svg.push("<text x=\"${s.x}\" y=\"${s.y + 4}\" font-size=\"12\" text-anchor=\"middle\">$name</text>")
+    }
+    svg.push("</svg>")
+    svg
+}
+
+pub fn trace_text(trace: Vec<Step>, idx: u64) -> str {
+    if trace.is_empty() { return "no trace" }
+    let i = if idx >= trace.len() { trace.len() - 1 } else { idx }
+    let step = trace.get_cloned(i) ?? Step { state: "", vars: [], via: "" }
+    let vars_str = ""
+    let first = true
+    for b in step.vars {
+        if !first { vars_str.push(", ") }
+        first = false
+        match b.1 {
+            .Int { v } => vars_str.push("${b.0}=$v"),
+            .Bool { v } => { let txt = if v { "true" } else { "false" }; vars_str.push("${b.0}=$txt") }
+        }
+    }
+    "Step ${i + 1}/${trace.len()} via ${step.via} at ${step.state}: $vars_str"
+}
+
+pub fn verdict_banner(v: Verdict) -> str {
+    match v {
+        .Pass { explored } => "PASS - all invariants hold over $explored explored configuration(s)",
+        .Fail { trace, reason } => "FAIL - $reason (counterexample: ${trace.len()} step(s))",
+        .Inconclusive { explored } => "INCONCLUSIVE - exploration cap reached after $explored configuration(s); this is not a pass",
+    }
+}
+
+test "svg highlights the traced state" {
+    let m = atm_model()
+    let v = check(m.clone())
+    match v {
+        .Fail { trace, .. } => {
+            let svg = render_svg(m.clone(), trace.clone(), trace.len() - 1)
+            assert svg.contains("withdraw_bug")
+            assert svg.contains("#d33")
+            assert svg.contains("Idle")
+        }
+        _ => assert false,
+    }
+}
+
+test "trace stepper text shows variables" {
+    let v = check(atm_model())
+    match v {
+        .Fail { trace, .. } => {
+            let t = trace_text(trace.clone(), 2)
+            assert t.contains("balance=-5")
+            assert t.contains("withdraw_bug")
+            assert t.contains("3/3")
+        }
+        _ => assert false,
+    }
+}
+
+test "banners distinguish pass fail inconclusive" {
+    assert verdict_banner(.Pass { explored: 4 }).contains("PASS")
+    assert verdict_banner(.Fail { trace: [], reason: "boom" }).contains("FAIL")
+    assert verdict_banner(.Inconclusive { explored: 2 }).contains("not a pass")
+}
