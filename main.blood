@@ -1,13 +1,79 @@
 namespace tracecheck
 
-pub fn greet() -> str {
-    "hello from tracecheck\n"
+pub fn run_model_text(s: str) -> (str, u8) {
+    match model_from_json(s.clone()) {
+        .Err(msg) => ("error: $msg\n", 2u8),
+        .Ok(m) => {
+            let errs = validate(m.clone())
+            if !errs.is_empty() {
+                let out = "model errors:\n"
+                for e in errs { out.push("- $e\n") }
+                return (out, 2u8)
+            }
+            let v = check(m.clone())
+            match v.clone() {
+                .Pass { .. } => ("${verdict_banner(v)}\n", 0u8),
+                .Inconclusive { .. } => ("${verdict_banner(v)}\n", 3u8),
+                .Fail { trace, .. } => {
+                    let out = "${verdict_banner(v)}\n"
+                    for i in 0..trace.len() {
+                        out.push("${trace_text(trace.clone(), i)}\n")
+                    }
+                    (out, 1u8)
+                }
+            }
+        }
+    }
 }
 
-pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
-    std.sys.Stdio.write_out(greet())?
+@export("tracecheck_check_atm")
+pub fn check_atm_export() -> i64 {
+    match check(atm_model()) {
+        .Fail { trace, .. } => trace.len().to_i64(),
+        .Pass { .. } => 0,
+        .Inconclusive { .. } => -1,
+    }
 }
 
-test "greets" {
-    assert greet() == "hello from tracecheck\n"
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
+    let args = std.os.args()
+    if args.len() == 0 {
+        std.sys.Stdio.write_out("usage: tracecheck <model.json>\n")?
+        2
+    } else {
+        let text = std.sys.Fs.read_text(args[0].clone())?
+        let (report, code) = run_model_text(text)
+        std.sys.Stdio.write_out(report)?
+        code
+    }
+}
+
+test "cli text atm buggy fails with trace" {
+    let (report, code) = run_model_text(model_to_json(atm_model()))
+    assert code == 1
+    assert report.contains("FAIL")
+    assert report.contains("balance=-5")
+}
+
+test "cli text malformed json is code 2" {
+    let (report, code) = run_model_text("{oops")
+    assert code == 2
+    assert report.contains("JSON")
+}
+
+test "example JSON documents behave as documented" {
+    // Exact contents of examples/atm.json and examples/lockout.json.
+    let atm = "{\"start\":\"idle\",\"states\":[{\"id\":\"idle\",\"name\":\"Idle\",\"x\":0,\"y\":0}],\"vars\":[{\"name\":\"balance\",\"kind\":\"int\",\"min\":-100,\"max\":100,\"init\":10}],\"transitions\":[{\"id\":\"t1\",\"from\":\"idle\",\"to\":\"idle\",\"name\":\"withdraw_small\",\"guard\":\"balance >= 5\",\"effects\":[\"balance -= 5\"]},{\"id\":\"t2\",\"from\":\"idle\",\"to\":\"idle\",\"name\":\"withdraw_bug\",\"guard\":\"\",\"effects\":[\"balance -= 10\"]}],\"invariants\":[\"balance >= 0\"],\"cap\":1000}"
+    let (r1, c1) = run_model_text(atm)
+    assert c1 == 1 && r1.contains("balance=-5")
+    let lock = "{\"start\":\"open\",\"states\":[{\"id\":\"open\",\"name\":\"Open\",\"x\":80,\"y\":120},{\"id\":\"locked_state\",\"name\":\"Locked\",\"x\":340,\"y\":120}],\"vars\":[{\"name\":\"attempts\",\"kind\":\"int\",\"min\":0,\"max\":3,\"init\":0},{\"name\":\"locked\",\"kind\":\"bool\",\"min\":0,\"max\":1,\"init\":0}],\"transitions\":[{\"id\":\"t_fail\",\"from\":\"open\",\"to\":\"open\",\"name\":\"fail_attempt\",\"guard\":\"attempts < 3\",\"effects\":[\"attempts += 1\"]},{\"id\":\"t_lock\",\"from\":\"open\",\"to\":\"locked_state\",\"name\":\"lock\",\"guard\":\"attempts >= 3\",\"effects\":[\"locked = true\"]},{\"id\":\"t_unlock\",\"from\":\"locked_state\",\"to\":\"open\",\"name\":\"unlock\",\"guard\":\"locked\",\"effects\":[\"locked = false\",\"attempts = 0\"]}],\"invariants\":[\"attempts <= 3\",\"locked == false or attempts >= 3\"],\"cap\":1000}"
+    let (r2, c2) = run_model_text(lock)
+    assert c2 == 0 && r2.contains("PASS")
+}
+
+test "cli text invalid model is code 2" {
+    let m = Model { start: "ghost", ..atm_model() }
+    let (report, code) = run_model_text(model_to_json(m))
+    assert code == 2
+    assert report.contains("start state 'ghost' not found")
 }

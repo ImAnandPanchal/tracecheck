@@ -2,4 +2,6 @@ Package {
     name: "tracecheck"
     version: "0.1.0"
     entry: "tracecheck.main"
+    toolchain: "0.0.30"
+    ffi: Ffi { symbols: ["tracecheck_check_atm"] }
 }
