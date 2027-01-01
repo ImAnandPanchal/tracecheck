@@ -1,0 +1,225 @@
+namespace tracecheck
+
+@derive(std.Eq)
+pub struct Step { state: str, vars: Vec<(str, Value)>, via: str }
+
+@derive(std.Eq)
+pub enum Verdict {
+    Pass { explored: u64 },
+    Fail { trace: Vec<Step>, reason: str },
+    Inconclusive { explored: u64 },
+}
+
+pub struct Config { state: str, env: Vec<(str, Value)>, path: Vec<Step> }
+
+pub fn initial_env(m: Model) -> Vec<(str, Value)> {
+    let env: Vec<(str, Value)> = []
+    for v in m.vars {
+        if v.kind == "bool" {
+            env.push((v.name.clone(), .Bool { v: v.init != 0 }))
+        } else {
+            env.push((v.name.clone(), .Int { v: v.init }))
+        }
+    }
+    env
+}
+
+pub fn config_key(state: str, env: Vec<(str, Value)>) -> str {
+    let key = "$state|"
+    for i in 0..env.len() {
+        let b = env.get_cloned(i) ?? ("", .Int { v: 0 })
+        match b.1 {
+            .Int { v } => key.push("${b.0}=$v;"),
+            .Bool { v } => { let bit: i64 = if v { 1 } else { 0 }; key.push("${b.0}=$bit;") }
+        }
+    }
+    key
+}
+
+pub fn invariants_ok(m: Model, env: Vec<(str, Value)>) -> Result<bool, str> {
+    for inv in m.invariants {
+        match parse_expr(inv.clone()) {
+            .Ok(e) => match eval_bool(e, env.clone()) {
+                .Ok(true) => {}
+                .Ok(false) => return .Err("invariant violated: $inv"),
+                .Err(err) => return .Err("invariant '$inv' cannot be evaluated: ${err.msg}"),
+            },
+            .Err(e) => return .Err("invariant '$inv' does not parse at ${e.pos}: ${e.msg}"),
+        }
+    }
+    .Ok(true)
+}
+
+pub fn range_violation(m: Model, env: Vec<(str, Value)>) -> Option<str> {
+    for v in m.vars {
+        if v.kind == "int" {
+            match lookup(env.clone(), v.name.clone()) {
+                .Ok(.Int { v: x }) => {
+                    if x < v.min || x > v.max {
+                        return .Some("variable '${v.name}' = $x out of range [${v.min}, ${v.max}]")
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    .None
+}
+
+pub fn check(m: Model) -> Verdict {
+    if m.cap == 0 { return .Inconclusive { explored: 0 } }
+    let env0 = initial_env(m.clone())
+    let step0 = Step { state: m.start.clone(), vars: env0.clone(), via: "start" }
+    match invariants_ok(m.clone(), env0.clone()) {
+        .Err(reason) => return .Fail { trace: [step0], reason },
+        .Ok(_) => {}
+    }
+    let visited: Vec<str> = [config_key(step0.state.clone(), env0.clone())]
+    let queue: Vec<Config> = [Config { state: m.start.clone(), env: env0, path: [step0] }]
+    let head: u64 = 0
+    while head < queue.len() {
+        let cfg = queue.get_cloned(head) ?? Config { state: "", env: [], path: [] }
+        head += 1
+        for t in m.transitions {
+            if t.from != cfg.state { continue }
+            if t.guard != "" {
+                match parse_expr(t.guard.clone()) {
+                    .Ok(e) => match eval_bool(e, cfg.env.clone()) {
+                        .Ok(true) => {}
+                        .Ok(false) => continue,
+                        .Err(err) => return .Fail { trace: cfg.path.clone(), reason: "guard of transition '${t.id}' cannot be evaluated: ${err.msg}" },
+                    },
+                    .Err(e) => return .Fail { trace: cfg.path.clone(), reason: "guard of transition '${t.id}' does not parse at ${e.pos}: ${e.msg}" },
+                }
+            }
+            let env2 = cfg.env.clone()
+            let failed: Option<str> = .None
+            for eff_src in t.effects {
+                match parse_effect(eff_src.clone()) {
+                    .Ok(eff) => match apply_effect(eff, env2.clone()) {
+                        .Ok(next_env) => env2 = next_env,
+                        .Err(err) => { failed = .Some(err.msg); break }
+                    },
+                    .Err(e) => { failed = .Some("effect '${t.id}' does not parse at ${e.pos}: ${e.msg}"); break }
+                }
+            }
+            let step = Step { state: t.to.clone(), vars: env2.clone(), via: t.name.clone() }
+            let trace2: Vec<Step> = []
+            for s in cfg.path { trace2.push(s.clone()) }
+            trace2.push(step.clone())
+            match failed {
+                .Some(reason) => return .Fail { trace: trace2, reason },
+                .None => {}
+            }
+            match range_violation(m.clone(), env2.clone()) {
+                .Some(reason) => return .Fail { trace: trace2, reason: "$reason after transition '${t.id}'" },
+                .None => {}
+            }
+            match invariants_ok(m.clone(), env2.clone()) {
+                .Err(reason) => return .Fail { trace: trace2, reason },
+                .Ok(_) => {}
+            }
+            let key = config_key(t.to.clone(), env2.clone())
+            if visited.contains(key.clone()) { continue }
+            if visited.len() >= m.cap { return .Inconclusive { explored: visited.len() } }
+            visited.push(key)
+            queue.push(Config { state: t.to.clone(), env: env2, path: trace2 })
+        }
+    }
+    .Pass { explored: visited.len() }
+}
+
+fn step_var(s: Step, name: str) -> i64 {
+    match lookup(s.vars.clone(), name) {
+        .Ok(.Int { v }) => v,
+        _ => -99999,
+    }
+}
+
+fn fixed_atm() -> Model {
+    let bug = atm_model()
+    let ts: Vec<Transition> = []
+    for t in bug.transitions {
+        if t.id == "t2" {
+            ts.push(Transition { guard: "balance >= 10", ..t.clone() })
+        } else {
+            ts.push(t.clone())
+        }
+    }
+    Model { transitions: ts, ..bug }
+}
+
+test "seeded ATM bug yields shortest trace ending balance=-5" {
+    match check(atm_model()) {
+        .Fail { trace, reason } => {
+            assert trace.len() == 3
+            assert step_var(trace.get_cloned(2) ?? Step { state: "", vars: [], via: "" }, "balance") == -5
+            assert reason.contains("balance >= 0")
+        }
+        _ => assert false,
+    }
+}
+
+test "guarded ATM passes" {
+    match check(fixed_atm()) {
+        .Pass { .. } => assert true,
+        _ => assert false,
+    }
+}
+
+test "tiny cap is inconclusive never pass" {
+    let m = Model { cap: 2, ..fixed_atm() }
+    match check(m) {
+        .Inconclusive { explored } => assert explored <= 2,
+        _ => assert false,
+    }
+}
+
+test "self-loop terminates" {
+    let m = Model {
+        start: "s"
+        states: [State { id: "s", name: "S", x: 0, y: 0 }]
+        vars: []
+        transitions: [Transition { id: "t", from: "s", to: "s", name: "loop", guard: "", effects: [] }]
+        invariants: []
+        cap: 100
+    }
+    match check(m) {
+        .Pass { explored } => assert explored == 1,
+        _ => assert false,
+    }
+}
+
+test "out-of-range effect fails with trace" {
+    let m = Model {
+        transitions: [Transition { id: "t", from: "idle", to: "idle", name: "boom", guard: "", effects: ["balance = 999"] }]
+        ..atm_model()
+    }
+    match check(m) {
+        .Fail { trace, reason } => {
+            assert reason.contains("out of range")
+            assert trace.len() == 2
+            assert step_var(trace.get_cloned(1) ?? Step { state: "", vars: [], via: "" }, "balance") == 999
+        }
+        _ => assert false,
+    }
+}
+
+test "invariant violated at initial state fails with length 1 trace" {
+    let m = Model { vars: [Var { name: "balance", kind: "int", min: -100, max: 100, init: -1 }], ..atm_model() }
+    match check(m) {
+        .Fail { trace, .. } => assert trace.len() == 1,
+        _ => assert false,
+    }
+}
+
+test "explored never exceeds cap" {
+    for cap in [1u64, 2, 3, 5, 1000] {
+        let m = Model { cap, ..atm_model() }
+        match check(m) {
+            .Pass { explored } => assert explored <= cap,
+            .Inconclusive { explored } => assert explored <= cap,
+            .Fail { .. } => assert true,
+        }
+    }
+}
